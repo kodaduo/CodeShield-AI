@@ -1,4 +1,4 @@
-name: Import GGUF to GitHub Releases
+name: Build Full Repository Structure
 on:
   workflow_dispatch:
 
@@ -6,23 +6,96 @@ permissions:
   contents: write
 
 jobs:
-  import-model:
+  populate-repo:
     runs-on: ubuntu-latest
     steps:
-      - name: Download GGUF from Hugging Face
-        run: |
-          curl -L -o codeshield-ai-q4_k_m.gguf "https://huggingface.co/kodaduo/CodeShield-AI-Q4_K_M-GGUF/resolve/main/codeshield-ai-q4_k_m.gguf"
+      - uses: actions/checkout@v4
 
-      - name: Split into 1.6GB parts for GitHub limit
+      - name: Fetch tokenizer and config files from Hugging Face
         run: |
-          split -b 1600M -d -a 2 codeshield-ai-q4_k_m.gguf codeshield-ai-q4_k_m.gguf.part
-          rm codeshield-ai-q4_k_m.gguf
+          mkdir -p config
+          for file in config.json generation_config.json tokenizer.json tokenizer_config.json chat_template.jinja; do
+            curl -L -s -o "config/$file" "https://huggingface.co/kodaduo/CodeShield-AI/resolve/main/$file"
+          done
 
-      - name: Publish to GitHub Releases
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Create Ollama Modelfile and Python CLI scanner
         run: |
-          gh release create v1.0.0 codeshield-ai-q4_k_m.gguf.part* \
-            --repo "${{ github.repository }}" \
-            --title "CodeShield-AI v1.0.0 (GGUF Q4_K_M)" \
-            --notes "Birlashtirish: \`cat codeshield-ai-q4_k_m.gguf.part* > codeshield-ai-q4_k_m.gguf\`"
+          cat << 'EOF' > Modelfile
+          FROM hf.co/kodaduo/CodeShield-AI-Q4_K_M-GGUF
+          PARAMETER temperature 0.2
+          PARAMETER num_ctx 8192
+          SYSTEM """You are CodeShield-AI, a defensive cybersecurity auditor. Analyze source code for vulnerabilities (OWASP Top 10, CWE), explain the security impact clearly, and provide secure patched code."""
+          EOF
+
+          cat << 'EOF' > requirements.txt
+          huggingface_hub>=0.24.0
+          llama-cpp-python>=0.2.90
+          EOF
+
+          cat << 'EOF' > audit.py
+          import sys
+          from huggingface_hub import hf_hub_download
+          from llama_cpp import Llama
+
+          if len(sys.argv) < 2:
+              print("Usage: python audit.py <path_to_source_file>")
+              sys.exit(1)
+
+          with open(sys.argv[1], "r", encoding="utf-8") as f:
+              code = f.read()
+
+          model_path = hf_hub_download(
+              repo_id="kodaduo/CodeShield-AI-Q4_K_M-GGUF",
+              filename="codeshield-ai-q4_k_m.gguf",
+          )
+
+          llm = Llama(model_path=model_path, n_ctx=8192, n_gpu_layers=-1, verbose=False)
+          res = llm.create_chat_completion(
+              messages=[
+                  {"role": "system", "content": "You are CodeShield-AI, a defensive cybersecurity auditor. Identify vulnerabilities and provide secure fixes."},
+                  {"role": "user", "content": f"Audit this code for security vulnerabilities:\n\n```\n{code}\n```"},
+              ],
+              temperature=0.2,
+          )
+          print(res["choices"][0]["message"]["content"])
+          EOF
+
+      - name: Update README Model Card
+        run: |
+          cat << 'EOF' > README.md
+          # 🛡️ CodeShield-AI (7B) — Defensive Cybersecurity Auditor
+
+          **CodeShield-AI** is an open-source, locally deployable defensive cybersecurity auditor fine-tuned from `Qwen2.5-Coder-7B-Instruct` using Unsloth QLoRA.
+
+          ## 🤗 Model Weights
+          - **GGUF (Q4_K_M — 4.68 GB):** [kodaduo/CodeShield-AI-Q4_K_M-GGUF](https://huggingface.co/kodaduo/CodeShield-AI-Q4_K_M-GGUF)
+          - **Full 16-bit Safetensors (15.2 GB):** [kodaduo/CodeShield-AI](https://huggingface.co/kodaduo/CodeShield-AI)
+          - **GitHub Releases (`v1.0.0` Split Archive):** [Releases Page](https://github.com/kodaduo/CodeShield-AI/releases/tag/v1.0.0)
+
+          ## 🚀 Quick Start
+
+          ### Option 1: Ollama (1 Command)
+          ```bash
+          ollama run hf.co/kodaduo/CodeShield-AI-Q4_K_M-GGUF
+          ```
+
+          ### Option 2: Python Security Scanner (`audit.py`)
+          ```bash
+          pip install -r requirements.txt
+          python audit.py path/to/vulnerable_file.py
+          ```
+
+          ## 📊 Training Details
+          - **Base Model:** `unsloth/Qwen2.5-Coder-7B-Instruct-bnb-4bit`
+          - **Dataset Mix:** 85% `CyberNative/Code_Vulnerability_Security_DPO` + 15% `mlabonne/FineTome-100k`
+          - **Split:** Train `3,609` | Val `773` | Test `774`
+          - **Final Loss:** Train `0.2660` | Val `0.2870`
+          EOF
+
+      - name: Commit files to repository
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add config Modelfile requirements.txt audit.py README.md
+          git commit -m "Add model configs, Modelfile, CLI auditor, and full Model Card"
+          git push

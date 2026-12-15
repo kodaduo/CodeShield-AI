@@ -1,6 +1,2 @@
-unsloth
-trl
-peft
-accelerate
-bitsandbytes
-datasets
+huggingface_hub>=0.24.0
+llama-cpp-python>=0.2.90
